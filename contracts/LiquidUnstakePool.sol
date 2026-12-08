@@ -151,6 +151,8 @@ contract LiquidUnstakePool is
     ) internal virtual override nonReentrant {
         _assets = _getAssetsDeposit(_assets);
         _revertIfInvalidDeposit(_assets);
+        // a deposit that rounds to zero shares would be donated to the existing LPs
+        require(_shares > 0, "Zero shares");
         _mint(_receiver, _shares);
         ethBalance += _assets;
         emit AddLiquidity(_caller, _receiver, _assets, _shares);
