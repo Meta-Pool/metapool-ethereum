@@ -13,6 +13,15 @@ struct withdrawRequest {
     address receiver;
 }
 
+// One entry per requestWithdraw call, never merged with another. `receiver` is who may
+// claim it, independent of who called redeem/withdraw on Staking (see requestWithdraw).
+struct WithdrawRequestById {
+    uint256 amount;
+    uint256 unlockEpoch;
+    address receiver;
+    bool claimed;
+}
+
 /// @title Manage withdrawals from validators to users
 /// @notice Receive request for withdrawals from Staking and allow users to complete the withdrawals once the epoch is reached
 /// @dev As the disassemble of validators is delayed, this contract manage the pending withdraw from users to allow the to complet it once his unlockEpoch is reached and if the contract has enough ETH
@@ -30,6 +39,13 @@ contract Withdrawal is OwnableUpgradeable {
     uint32 public constant MAX_VALIDATORS_DISASSEMBLE_TIME = 90 days;
     uint32 public validatorsDisassembleTime;
 
+    // Appended fields: every request from here on is tracked by id, not by address, so it
+    // can never be merged into (or overwritten by) another request, and it is always claimed
+    // by the receiver Staking recorded, never by whichever address happened to call redeem.
+    uint256 public nextWithdrawId;
+    mapping(uint256 => WithdrawRequestById) public pendingWithdrawsById;
+    mapping(address => uint256[]) public receiverWithdrawIds;
+
     event RequestWithdraw(
         address indexed caller,
         uint256 amount,
@@ -42,6 +58,14 @@ contract Withdrawal is OwnableUpgradeable {
         address receiver,
         uint256 unlockEpoch
     );
+    event RequestWithdrawById(
+        uint256 indexed id,
+        address indexed caller,
+        address indexed receiver,
+        uint256 amount,
+        uint256 unlockEpoch
+    );
+    event CompleteWithdrawById(uint256 indexed id, address indexed receiver, uint256 amount);
 
     error NotAuthorized(address _caller, address _authorized);
     error EpochNotReached(uint256 _currentEpoch, uint256 _unlockEpoch);
@@ -50,6 +74,8 @@ contract Withdrawal is OwnableUpgradeable {
     error WithdrawalsNotStarted(uint256 _currentEpoch, uint256 _startEpoch);
     error ClaimTooSoon(uint256 timestampUnlock);
     error InvalidConfig(uint256 valueSent, uint256 maxValue);
+    error NotRequestReceiver(uint256 _id, address _caller, address _receiver);
+    error RequestAlreadyClaimed(uint256 _id);
 
     modifier onlyStaking() {
         if (msg.sender != mpETH) revert NotAuthorized(msg.sender, mpETH);
@@ -100,27 +126,74 @@ contract Withdrawal is OwnableUpgradeable {
     }
 
     /// @notice Queue ETH withdrawal
-    /// @dev Multiples withdrawals are accumulative, but will restart the epoch unlock
+    /// @dev Each call opens its own request, claimable only by `_receiver` (see completeWithdrawById).
+    /// `_user` is kept only for the RequestWithdraw event; it is no longer used to key storage,
+    /// because `_user` is whoever called redeem/withdraw on Staking (caller), which for a
+    /// redemption routed through an intermediary contract such as ERC4626Router is that
+    /// contract's own address, not the person who is actually owed the ETH.
     /// Shares used for this request should be already burned in the calling function (Staking._withdraw)
     /// @param _amountOut ETH amount to withdraw
-    /// @param _user Owner of the withdrawal
+    /// @param _user Caller that redeemed on Staking (recorded for the event only)
+    /// @return id The id to pass to completeWithdrawById
     function requestWithdraw(
         uint256 _amountOut,
         address _user,
         address _receiver
-    ) external onlyStaking {
+    ) external onlyStaking returns (uint256 id) {
         uint256 currentEpoch = getEpoch();
         if (currentEpoch < withdrawalsStartEpoch)
             revert WithdrawalsNotStarted(currentEpoch, withdrawalsStartEpoch);
         uint256 unlockEpoch = currentEpoch + 1;
-        pendingWithdraws[_user].amount += _amountOut;
-        pendingWithdraws[_user].unlockEpoch = unlockEpoch;
-        pendingWithdraws[_user].receiver = _receiver;
+        address receiver = _receiver == address(0) ? _user : _receiver;
+
+        id = nextWithdrawId++;
+        pendingWithdrawsById[id] = WithdrawRequestById({
+            amount: _amountOut,
+            unlockEpoch: unlockEpoch,
+            receiver: receiver,
+            claimed: false
+        });
+        receiverWithdrawIds[receiver].push(id);
+
         totalPendingWithdraw += _amountOut;
-        emit RequestWithdraw(_user, _amountOut, _receiver, unlockEpoch);
+        emit RequestWithdraw(_user, _amountOut, receiver, unlockEpoch);
+        emit RequestWithdrawById(id, _user, receiver, _amountOut, unlockEpoch);
     }
 
-    /// @notice Process pending withdrawal if there's enough ETH
+    /// @notice Process a pending withdrawal opened after this upgrade, by its id.
+    /// @dev Only the recorded receiver can claim it, whatever address called redeem/withdraw
+    /// on Staking (see requestWithdraw). Anyone can call this function; it pays `receiver`
+    /// regardless of msg.sender, matching completeWithdraw's existing design of sending the
+    /// funds to the stored receiver rather than requiring the receiver to submit the tx.
+    function completeWithdrawById(uint256 _id) external {
+        WithdrawRequestById memory _withdrawR = pendingWithdrawsById[_id];
+
+        if (_withdrawR.amount == 0) revert UserDontHavePendingWithdraw(address(0));
+        if (_withdrawR.claimed) revert RequestAlreadyClaimed(_id);
+
+        uint256 unlockTime = getEpochStartTime(_withdrawR.unlockEpoch) + validatorsDisassembleTime;
+        if (block.timestamp < unlockTime) revert ClaimTooSoon(unlockTime);
+
+        pendingWithdrawsById[_id].claimed = true;
+        totalPendingWithdraw -= _withdrawR.amount;
+        payable(_withdrawR.receiver).sendValue(_withdrawR.amount);
+        emit CompleteWithdrawById(_id, _withdrawR.receiver, _withdrawR.amount);
+        emit CompleteWithdraw(
+            _withdrawR.receiver,
+            _withdrawR.amount,
+            _withdrawR.receiver,
+            _withdrawR.unlockEpoch
+        );
+    }
+
+    /// @return The ids of every request (claimed or not) ever opened for `_receiver`.
+    function getWithdrawIdsForReceiver(address _receiver) external view returns (uint256[] memory) {
+        return receiverWithdrawIds[_receiver];
+    }
+
+    /// @notice Process a pending withdrawal opened before this upgrade, under the old
+    /// per-address scheme. Left in place only so ETH already queued under msg.sender's own
+    /// address, from a direct (non-routed) redemption, is not stranded by the upgrade.
     function completeWithdraw() external {
         withdrawRequest memory _withdrawR = pendingWithdraws[msg.sender];
 

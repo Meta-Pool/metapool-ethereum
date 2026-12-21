@@ -70,12 +70,13 @@ describe("Withdrawal", function () {
       await staking.connect(user).depositETH(user.address, { value: depositAmount })
       await staking.connect(user).approve(staking.address, depositAmount)
       await staking.connect(user).redeem(depositAmount, user.address, user.address)
-      const unlockEpoch = BigNumber.from(
-        (await withdrawal.pendingWithdraws(user.address)).unlockEpoch
-      )
+      const ids = await withdrawal.getWithdrawIdsForReceiver(user.address)
+      expect(ids.length).to.eq(1)
+      const req = await withdrawal.pendingWithdrawsById(ids[0])
       expect(await staking.balanceOf(user.address)).to.eq(0)
-      expect((await withdrawal.pendingWithdraws(user.address)).amount).to.eq(depositAmount)
-      expect((await withdrawal.pendingWithdraws(user.address)).unlockEpoch).to.eq(unlockEpoch)
+      expect(req.amount).to.eq(depositAmount)
+      expect(req.receiver).to.eq(user.address)
+      expect(req.claimed).to.eq(false)
       expect(await staking.convertToAssets(toEthers(1))).to.eq(mpETHPrice)
     })
 
@@ -93,7 +94,8 @@ describe("Withdrawal", function () {
           0,
           await depositContract.get_deposit_root()
         )
-      await expect(withdrawal.connect(user).completeWithdraw()).to.be.revertedWithCustomError(
+      const [id] = await withdrawal.getWithdrawIdsForReceiver(user.address)
+      await expect(withdrawal.completeWithdrawById(id)).to.be.revertedWithCustomError(
         withdrawal,
         "ClaimTooSoon"
       )
@@ -117,7 +119,8 @@ describe("Withdrawal", function () {
       const validatorsDisassembleTime = await withdrawal.validatorsDisassembleTime()
       const epochPlusDisassembleTime =
         (await provider.getBlock("latest")).timestamp + validatorsDisassembleTime
-      await expect(withdrawal.connect(user).completeWithdraw())
+      const [id] = await withdrawal.getWithdrawIdsForReceiver(user.address)
+      await expect(withdrawal.completeWithdrawById(id))
         .to.be.revertedWithCustomError(withdrawal, "ClaimTooSoon")
         .withArgs(epochPlusDisassembleTime)
     })
@@ -138,7 +141,8 @@ describe("Withdrawal", function () {
         )
       const validatorsDisassembleTime = await withdrawal.validatorsDisassembleTime()
       await time.increase((await withdrawal.getEpochTimeLeft()).add(validatorsDisassembleTime))
-      await expect(withdrawal.connect(user).completeWithdraw()).to.be.revertedWith(
+      const [id] = await withdrawal.getWithdrawIdsForReceiver(user.address)
+      await expect(withdrawal.completeWithdrawById(id)).to.be.revertedWith(
         "Address: insufficient balance"
       )
     })
@@ -161,19 +165,103 @@ describe("Withdrawal", function () {
         )
       const validatorsDisassembleTime = await withdrawal.validatorsDisassembleTime()
       await time.increase((await withdrawal.getEpochTimeLeft()).add(validatorsDisassembleTime))
+      const [id] = await withdrawal.getWithdrawIdsForReceiver(user.address)
       await owner.sendTransaction({
         to: withdrawal.address,
-        value: (await withdrawal.pendingWithdraws(user.address)).amount,
+        value: (await withdrawal.pendingWithdrawsById(id)).amount,
       })
-      await withdrawal.connect(user).completeWithdraw()
-      expect((await withdrawal.pendingWithdraws(user.address)).amount).to.eq(0)
-      expect((await withdrawal.pendingWithdraws(user.address)).unlockEpoch).to.eq(0)
+      const before = await provider.getBalance(user.address)
+      const tx = await withdrawal.connect(user).completeWithdrawById(id)
+      await expect(tx).to.emit(withdrawal, "CompleteWithdrawById").withArgs(id, user.address, depositAmount)
+      expect(await provider.getBalance(user.address)).to.eq(before.add(depositAmount))
+      expect((await withdrawal.pendingWithdrawsById(id)).claimed).to.eq(true)
+      await expect(withdrawal.completeWithdrawById(id)).to.be.revertedWithCustomError(
+        withdrawal,
+        "RequestAlreadyClaimed"
+      )
       expect(await withdrawal.totalPendingWithdraw()).to.eq(0)
       expect(await staking.convertToAssets(toEthers(1))).to.eq(mpETHPrice)
       expect(await staking.totalAssets()).to.eq(totalAssets)
     })
 
     // TODO: Test request and complete withdraws with estimatedRewardsPerSecond > 0 and < 0
+
+    it("A redemption routed through ERC4626Router no longer strands the user's ETH", async () => {
+      // Reproduces the reported bug: redeeming through a router used to record the pending
+      // withdrawal under the router's own address, which has no way to call completeWithdraw(),
+      // so the user's shares were burned and the ETH became permanently unclaimable.
+      const Router = await ethers.getContractFactory("ERC4626Router")
+      const router = await Router.deploy()
+      await router.deployed()
+
+      await withdrawal.setWithdrawalsStartEpoch(0)
+      const depositAmount = toEthers(32)
+      await staking.connect(user).depositETH(user.address, { value: depositAmount })
+      await staking.connect(user).approve(router.address, depositAmount)
+
+      await router.connect(user).redeemFromVault(staking.address, user.address, depositAmount, 0)
+      expect(await staking.balanceOf(user.address)).to.eq(0)
+
+      // The old per-address path has nothing for either the user or the router: this is the
+      // freeze. Both are no-ops/empty rather than one holding the funds.
+      await expect(withdrawal.connect(user).completeWithdraw()).to.be.revertedWithCustomError(
+        withdrawal,
+        "UserDontHavePendingWithdraw"
+      )
+      expect((await withdrawal.pendingWithdraws(router.address)).amount).to.eq(0)
+
+      // The fix: the request is tracked by id and keyed to the receiver the router passed
+      // through (the user), not to the router that called redeem.
+      const ids = await withdrawal.getWithdrawIdsForReceiver(user.address)
+      expect(ids.length).to.eq(1)
+      expect((await withdrawal.pendingWithdrawsById(ids[0])).receiver).to.eq(user.address)
+
+      await staking
+        .connect(activator)
+        .pushToBeacon(
+          [getValidator(withdrawalCredentials)],
+          0,
+          0,
+          await depositContract.get_deposit_root()
+        )
+      const validatorsDisassembleTime = await withdrawal.validatorsDisassembleTime()
+      await time.increase((await withdrawal.getEpochTimeLeft()).add(validatorsDisassembleTime))
+      await owner.sendTransaction({ to: withdrawal.address, value: depositAmount })
+
+      const before = await provider.getBalance(user.address)
+      await withdrawal.completeWithdrawById(ids[0])
+      expect(await provider.getBalance(user.address)).to.eq(before.add(depositAmount))
+    })
+
+    it("Two users redeeming through the same router each get their own request", async () => {
+      // Reproduces the reported "shared record" problem: under the old scheme every router
+      // redemption wrote to the same pendingWithdraws[router] entry, summing amounts and
+      // overwriting the receiver with whoever called last.
+      const Router = await ethers.getContractFactory("ERC4626Router")
+      const router = await Router.deploy()
+      await router.deployed()
+
+      await withdrawal.setWithdrawalsStartEpoch(0)
+      const aliceAmount = toEthers(10)
+      const bobAmount = toEthers(5)
+      await staking.connect(user).depositETH(user.address, { value: aliceAmount })
+      await staking.connect(owner).depositETH(owner.address, { value: bobAmount })
+      await staking.connect(user).approve(router.address, aliceAmount)
+      await staking.connect(owner).approve(router.address, bobAmount)
+
+      await router.connect(user).redeemFromVault(staking.address, user.address, aliceAmount, 0)
+      await router.connect(owner).redeemFromVault(staking.address, owner.address, bobAmount, 0)
+
+      const aliceIds = await withdrawal.getWithdrawIdsForReceiver(user.address)
+      const bobIds = await withdrawal.getWithdrawIdsForReceiver(owner.address)
+      expect(aliceIds.length).to.eq(1)
+      expect(bobIds.length).to.eq(1)
+      expect((await withdrawal.pendingWithdrawsById(aliceIds[0])).amount).to.eq(aliceAmount)
+      expect((await withdrawal.pendingWithdrawsById(aliceIds[0])).receiver).to.eq(user.address)
+      expect((await withdrawal.pendingWithdrawsById(bobIds[0])).amount).to.eq(bobAmount)
+      expect((await withdrawal.pendingWithdrawsById(bobIds[0])).receiver).to.eq(owner.address)
+      expect(await withdrawal.totalPendingWithdraw()).to.eq(aliceAmount.add(bobAmount))
+    })
   })
 
   describe("Activate validator with ETH from Withdrawal", async () => {
